@@ -31,7 +31,8 @@ flowchart TB
         I2["OllamaAdapter<br/>(ai/ollama_adapter.py)"]
         I3["FallbackAIAdapter<br/>(ai/resilient_adapter.py)"]
         I4["SupabaseMessageRepository<br/>(db/supabase_repo.py)"]
-        I5["Лимиты и антидубль<br/>(rate_limit.py)"]
+        I5["Лимиты и антидубль<br/>(rate_limit.py, middleware.py)"]
+        I7["Кэш вопросов<br/>(cache.py)"]
         I6["Middleware ошибок<br/>(error_handler.py)"]
     end
 
@@ -55,6 +56,7 @@ flowchart TB
     I3 -.->|"оборачивает адаптеры"| I2
     I4 -.->|"реализует порт"| D2
     T1 --> I5
+    T2 --> I5
     T2 --> I6
     C3 --> I1
     C3 --> I2
@@ -62,6 +64,7 @@ flowchart TB
     C1 --> C3
     C2 --> I1
     C2 --> I2
+    A2 --> I7
 ```
 
 **Правило зависимости:** стрелки идут только внутрь. `domain/` не импортирует ни `supabase`, ни `aiogram`, ни `groq` — поэтому use cases тестируются фейками без сети (см. `tests/test_business_logic.py`).
@@ -107,6 +110,8 @@ flowchart LR
     C --> D["DomainMessage(user_id, text, username)<br/>(domain/entities.py)"]
     D --> E["ProcessMessageUseCase.execute<br/>(application/use_cases)"]
     E --> F["FallbackAIAdapter.generate_response<br/>(infrastructure/ai)"]
+    E --> H1["История диалога<br/>(get_recent, AI_HISTORY_DEPTH)"]
+    E --> H2["Кэш вопросов<br/>(cache.py)"]
     F --> G["GroqAdapter или OllamaAdapter"]
     G --> H["AsyncGroq.chat.completions.create<br/>или POST /api/chat"]
     H --> I["SupabaseMessageRepository.save<br/>(infrastructure/db)"]
@@ -224,25 +229,39 @@ curl -X POST localhost:8000/webhook \
 
 ---
 
-## 9. Контракт API и зависимости
+## 9. Схема базы и миграции
+
+Схема версионируется SQL-файлами в [`migrations/`](../migrations):
+
+| Файл | Что делает |
+|---|---|
+| `001_init.sql` | создаёт `users` и `messages`, уникальность `(sender_id, telegram_message_id)`, индексы, включает RLS |
+| `002_add_telegram_message_id.sql` | для баз, созданных раньше: добавляет колонку и уникальный индекс |
+
+Применяются вручную в SQL Editor Supabase — бесплатный тариф не даёт CI-пайплайна миграций. Отдельный документ с моделью данных: [DATA-MODEL.md](DATA-MODEL.md).
+
+---
+
+## 10. Контракт API и зависимости
 
 **Контракт.** Источник правды — приложение FastAPI. Зафиксированный контракт лежит в [`openapi.yaml`](../openapi.yaml) и проверяется тестами: расхождение ломает CI. Swagger UI — `/docs`, схема — `/openapi.json`. Обновление: `python -m scripts.export_openapi`.
 
-**Почему `aiogram<3.34`.** Версия 3.34 строит тип `Annotated[list[RichTextUnion], FailFast(), Tag("list")]`, а `FailFast()` не хешируем. CPython 3.11 при сборке `Union` из `Annotated`-веток прогоняет метаданные через `set()` → `TypeError: unhashable type: 'FailFast'` на импорте. 3.33 работает; 3.34 падает независимо от версии pydantic. Пин снимается после переезда на Python 3.12 (см. [IMPROVEMENTS.md](IMPROVEMENTS.md#2-aiogram-что-сделано-и-что-даёт-апгрейд)).
+**Почему `aiogram<3.33`.** Версия 3.33 добавила `rich_text_union`, который строит тип `Annotated[list[RichTextUnion], FailFast(), Tag("list")]`, а `FailFast()` не хешируем. CPython 3.11 при сборке `Union` из `Annotated`-веток прогоняет метаданные через `set()` → `TypeError: unhashable type: 'FailFast'` прямо при импорте. Проверено на 3.30–3.32 (работают) и 3.33 (падает). Дополнительно aiogram 3.32 требует `pydantic<2.13` — поэтому в требованиях зафиксировано `<2.12`. Пин снимается после переезда на Python 3.12 (см. [IMPROVEMENTS.md](IMPROVEMENTS.md#2-aiogram-что-сделано-и-что-даёт-апгрейд)).
 
 **Версии-«заложники»:**
 
 | Пакет | Ограничение | Причина |
 |---|---|---|
-| `aiogram` | `<3.34` | описано выше |
-| `pydantic` | `>=2.11.7` (тянет supabase) | иначе падает `storage3`/`postgrest` |
+| `aiogram` | `<3.33` | описано выше |
+| `pydantic` | `>=2.11.7,<2.12` | нижняя граница — требование supabase, верхняя — совместимость с aiogram 3.32 |
 | Python | `3.11` | совместимость всей связки; 3.12 проверяется в CI информативно |
 
 ---
 
-## 10. Что смотреть при инциденте
+## 11. Что смотреть при инциденте
 
 1. `GET /health` — жив ли сервис, есть ли AI и бюджет.
 2. Логи Render, искать: `Groq недоступен`, `Все AI-провайдеры недоступны`, `Supabase insert error`, `Общий бюджет AI исчерпан`.
 3. Telegram: `python -m scripts.set_webhook --info` — куда реально смотрит бот и были ли ошибки доставки.
-4. Supabase → Table editor → `messages` — есть ли свежие строки.
+4. `GET /health/deep` — доступна ли база (этот же эндпоинт будит Render и не даёт Supabase уйти в паузу).
+5. Supabase → Table editor → `messages` — есть ли свежие строки.

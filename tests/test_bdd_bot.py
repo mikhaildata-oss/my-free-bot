@@ -15,6 +15,8 @@ from adapters.telegram.handlers import build_router
 from application.services import ApplicationServices
 from core.config import settings
 from infrastructure.ai.resilient_adapter import FallbackAIAdapter
+from infrastructure.cache import QuestionCache
+from infrastructure.middleware import ThrottlingMiddleware
 from infrastructure.rate_limit import (
     GlobalBudgetLimiter,
     SlidingWindowRateLimiter,
@@ -42,6 +44,9 @@ class World:
         default_factory=lambda: GlobalBudgetLimiter(per_minute=100, per_day=100)
     )
     dedup: UpdateDedupCache = field(default_factory=UpdateDedupCache)
+    cache: QuestionCache = field(
+        default_factory=lambda: QuestionCache(ttl_seconds=600, max_items=50)
+    )
     client: TestClient = field(default_factory=lambda: TestClient(app))
     responses: list = field(default_factory=list)
     no_services: bool = False
@@ -52,12 +57,15 @@ class World:
     def services(self) -> ApplicationServices | None:
         if self.no_services:
             return None
-        return ApplicationServices(FallbackAIAdapter(self.ai), self.repo)
+        return ApplicationServices(FallbackAIAdapter(self.ai), self.repo, self.cache)
 
     def rebuild(self) -> None:
         """Пересобирает транспорт под текущие фейки и публикует состояние в main.state."""
         self.bot = Bot(token="42:TEST", session=self.session)
         self.dp = Dispatcher()
+        self.dp.update.outer_middleware(
+            ThrottlingMiddleware(limiter=self.limiter, budget=self.budget)
+        )
         self.dp.include_router(build_router(self.services))
 
         state.ai = self.ai
@@ -247,6 +255,22 @@ def _no_rows(world: World):
 def _has_keyboard(world: World):
     last = world.session.requests[-1]
     assert getattr(last, "reply_markup", None) is not None
+
+
+@then(parsers.parse('AI получил историю с сообщением "{fragment}"'))
+def _history_contains(world: World, fragment: str):
+    contents = [item["content"] for item in world.ai.last_history]
+    assert fragment in contents, contents
+
+
+@then(parsers.parse("AI вызывался {times:d} раз"))
+def _ai_calls(world: World, times: int):
+    assert world.ai.calls == times, world.ai.calls
+
+
+@then(parsers.parse("в хранилище {count:d} записи"))
+def _rows_count(world: World, count: int):
+    assert len(world.repo.rows) == count, world.repo.rows
 
 
 @then("AI не вызывался")

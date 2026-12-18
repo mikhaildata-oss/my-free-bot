@@ -35,7 +35,12 @@ class Settings(BaseSettings):
     ai_timeout_seconds: float = 20.0
     ai_max_tokens: int = 500
     ai_temperature: float = 0.7
-    ai_history_depth: int = 5
+    ai_history_depth: int = 5          # сколько прошлых шагов диалога подставлять в промпт
+
+    # Кэш повторяющихся вопросов — экономия квоты (см. infrastructure/cache.py)
+    question_cache_enabled: bool = True
+    question_cache_ttl: int = 3600      # секунды жизни записи
+    question_cache_max_items: int = 200
 
     # --- Supabase ---
     supabase_url: str = ""

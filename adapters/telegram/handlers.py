@@ -32,6 +32,12 @@ HELP_TEXT = (
     "есть мягкий лимит сообщений в минуту."
 )
 
+DELETE_ASK_TEXT = (
+    "🗑 <b>Удалить историю?</b>\n\n"
+    "Будут удалены все сохранённые вопросы и ответы из базы. "
+    "Отменить это действие нельзя."
+)
+
 ABOUT_TEXT = (
     "🤖 <b>О боте</b>\n\n"
     "AI-ассистент в Telegram на бесплатных технологиях: "
@@ -78,6 +84,40 @@ def build_router(services: Optional[ApplicationServices] = None) -> Router:
             parse_mode="HTML",
         )
 
+    @router.message(Command("delete_me"))
+    async def cmd_delete_me(message: TgMessage) -> None:
+        await message.answer(
+            DELETE_ASK_TEXT,
+            parse_mode="HTML",
+            reply_markup=keyboards.get_delete_confirm_keyboard(),
+        )
+
+    @router.callback_query(F.data == "delete_ask")
+    async def cb_delete_ask(callback: CallbackQuery) -> None:
+        await callback.message.answer(
+            DELETE_ASK_TEXT,
+            parse_mode="HTML",
+            reply_markup=keyboards.get_delete_confirm_keyboard(),
+        )
+        await callback.answer()
+
+    @router.callback_query(F.data == "delete_confirm")
+    async def cb_delete_confirm(callback: CallbackQuery) -> None:
+        if services is None:
+            await callback.answer("Удаление недоступно", show_alert=True)
+            return
+
+        deleted = await services.delete_my_data.execute(callback.from_user.id)
+        await callback.message.answer(
+            f"🗑 Удалено записей: {deleted}. История диалога очищена."
+        )
+        await callback.answer("Готово")
+
+    @router.callback_query(F.data == "delete_cancel")
+    async def cb_delete_cancel(callback: CallbackQuery) -> None:
+        await callback.message.answer("Отменено — история осталась на месте.")
+        await callback.answer()
+
     @router.message(F.text & ~F.text.startswith("/"))
     async def handle_ai(message: TgMessage) -> None:
         user = _user_or_none(message)
@@ -89,6 +129,7 @@ def build_router(services: Optional[ApplicationServices] = None) -> Router:
             user_id=user.id,
             text=message.text or "",
             username=user.username or "unknown",
+            telegram_message_id=message.message_id,
         )
 
         try:

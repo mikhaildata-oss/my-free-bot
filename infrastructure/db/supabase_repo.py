@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Dict, List, Optional
 
 from loguru import logger
 from supabase import Client, create_client
@@ -15,8 +15,9 @@ class SupabaseMessageRepository(IMessageRepository):
     Физическая модель (см. docs/DATA-MODEL.md):
       users    : user_id bigint PK, username text, created_at timestamptz
       messages : id bigint PK, sender_id bigint, receiver_id bigint,
-                 text text, ai_response text, created_at timestamptz,
-                 ai_generated_at timestamptz
+                 telegram_message_id bigint, text text, ai_response text,
+                 created_at timestamptz, ai_generated_at timestamptz,
+                 unique (sender_id, telegram_message_id)
     """
 
     def __init__(self) -> None:
@@ -37,6 +38,7 @@ class SupabaseMessageRepository(IMessageRepository):
         username: str,
         message_text: str,
         ai_response: Optional[str] = None,
+        telegram_message_id: Optional[int] = None,
     ) -> Optional[int]:
         if self.client is None:
             return None
@@ -50,25 +52,57 @@ class SupabaseMessageRepository(IMessageRepository):
                 on_conflict="user_id",
             ).execute()
 
-            # 2. Вопрос и ответ AI хранятся в одной записи (одна запись = один диалог-шаг).
-            result = self.client.table(self.messages_table).insert(
-                {
-                    "sender_id": user_id,
-                    "receiver_id": self.bot_id,
-                    "text": message_text,
-                    "ai_response": ai_response,
-                    "created_at": now,
-                    "ai_generated_at": now if ai_response else None,
-                }
-            ).execute()
+            # 2. Идемпотентная вставка: повторный update не создаёт дубль.
+            result = (
+                self.client.table(self.messages_table)
+                .upsert(
+                    {
+                        "sender_id": user_id,
+                        "receiver_id": self.bot_id,
+                        "telegram_message_id": telegram_message_id,
+                        "text": message_text,
+                        "ai_response": ai_response,
+                        "created_at": now,
+                        "ai_generated_at": now if ai_response else None,
+                    },
+                    on_conflict="sender_id,telegram_message_id",
+                    ignore_duplicates=True,
+                )
+                .execute()
+            )
         except Exception as exc:
             logger.error(f"Supabase insert error: {type(exc).__name__}: {exc}")
             raise StorageError(str(exc)) from exc
 
-        row = (result.data or [{}])[0]
-        message_id = row.get("id")
+        rows = result.data or []
+        message_id = rows[0].get("id") if rows else None
         logger.info(f"Сохранено сообщение id={message_id} от user_id={user_id}")
         return message_id
+
+    async def get_recent(self, user_id: int, limit: int = 5) -> List[Dict[str, str]]:
+        """Последние шаги диалога: каждая строка превращается в пару вопрос/ответ."""
+        if self.client is None:
+            return []
+        try:
+            result = (
+                self.client.table(self.messages_table)
+                .select("text,ai_response,created_at")
+                .eq("sender_id", user_id)
+                .order("created_at", desc=True)
+                .limit(limit)
+                .execute()
+            )
+        except Exception as exc:
+            logger.error(f"Supabase history error: {type(exc).__name__}: {exc}")
+            return []
+
+        history: List[Dict[str, str]] = []
+        for row in reversed(result.data or []):  # от старых к новым
+            if row.get("text"):
+                history.append({"role": "user", "content": row["text"]})
+            if row.get("ai_response"):
+                history.append({"role": "assistant", "content": row["ai_response"]})
+        return history
 
     async def get_total_count(self) -> int:
         if self.client is None:
@@ -100,3 +134,18 @@ class SupabaseMessageRepository(IMessageRepository):
         except Exception as exc:
             logger.error(f"Supabase user count error: {type(exc).__name__}: {exc}")
             return 0
+
+    async def delete_user_messages(self, user_id: int) -> int:
+        if self.client is None:
+            return 0
+        try:
+            result = (
+                self.client.table(self.messages_table)
+                .delete(count="exact")
+                .eq("sender_id", user_id)
+                .execute()
+            )
+            return int(result.count or 0)
+        except Exception as exc:
+            logger.error(f"Supabase delete error: {type(exc).__name__}: {exc}")
+            raise StorageError(str(exc)) from exc

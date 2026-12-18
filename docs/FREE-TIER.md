@@ -44,13 +44,15 @@ flowchart TB
 
 | Механика | Где | Что защищает | Настройка |
 |---|---|---|---|
-| Персональный лимит (скользящее окно) | `SlidingWindowRateLimiter` | от одного спамера | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY` |
+| Персональный лимит (скользящее окно) | `SlidingWindowRateLimiter` + `ThrottlingMiddleware` | от одного спамера | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY` |
 | Общий бюджет бота | `GlobalBudgetLimiter` | от коллективного выгорания квоты | `GLOBAL_MINUTE_REQUEST_BUDGET`, `GLOBAL_DAILY_REQUEST_BUDGET` |
 | Учёт только AI-запросов | `_is_ai_request` | команды и кнопки не тратят квоту | — |
 | Антидубль update | `UpdateDedupCache` | повторная доставка не списывает квоту дважды | TTL 10 минут |
 | Ограничение длины ответа | `AI_MAX_TOKENS=500` | токены = деньги (в бесплатном — квота) | `core/config.py` |
 | Короткая история в промпте | `ai_history_depth=5` | не раздувать каждый запрос | `core/config.py` |
 | Фиксированный системный промпт | `core/prompts.py` | кэшируемые токены Groq **не считаются** в лимите | правка текста = сброс кэша |
+| Кэш повторяющихся вопросов | `infrastructure/cache.py` | самые частые вопросы вообще не доходят до модели | `QUESTION_CACHE_*` |
+| Память диалога с ограничением глубины | `AI_HISTORY_DEPTH=5` | контекст не раздувает промпт бесконечно | `core/config.py` |
 | Резервный провайдер | `FallbackAIAdapter` | 429 у Groq не ломает сервис | `OLLAMA_HOST` |
 | Человеческий отказ | `GRACEFUL_FALLBACK` | не выглядеть «сломанным» | `core/prompts.py` |
 
@@ -140,8 +142,9 @@ flowchart TD
 | `/stats` показывает те же числа | `storage` в `/health` | проект Supabase на паузе → Resume в панели |
 | Первое сообщение идёт ~40–60 сек | время последнего деплоя | включить пинг `/health` раз в 10–14 мин |
 | Бот молчит на все сообщения | `telegram` в `/health`, `--info` вебхука | перерегистрировать вебхук, проверить `TELEGRAM_WEBHOOK_SECRET` |
-| Квота сгорает за час | `free_tier_budget_left` в `/health` | снизить `RATE_LIMIT_*`, включить лимит на пользователя |
-| Расход токенов вырос | SQL «средняя длина ответа» в [DATA-MODEL.md](DATA-MODEL.md#аналитика-готовые-запросы) | уменьшить `AI_MAX_TOKENS`, уточнить системный промпт |
+| Квота сгорает за час | `free_tier_budget_left` в `/health` | снизить `RATE_LIMIT_*`, проверить `question_cache.hit_rate` |
+| Частые вопросы повторяются | `question_cache` в `/health` | кэш уже включён; при hit_rate ниже 10% проверить TTL |
+| Расход токенов вырос | SQL «средняя длина ответа» в [DATA-MODEL.md](DATA-MODEL.md#7-аналитика-готовые-запросы) | уменьшить `AI_MAX_TOKENS`, уточнить системный промпт |
 
 ---
 

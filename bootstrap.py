@@ -12,6 +12,7 @@ from domain.ports import IAIAdapter, IMessageRepository
 from infrastructure.ai.groq_adapter import GroqAdapter
 from infrastructure.ai.ollama_adapter import OllamaAdapter
 from infrastructure.ai.resilient_adapter import FallbackAIAdapter
+from infrastructure.cache import QuestionCache
 from infrastructure.db.supabase_repo import SupabaseMessageRepository
 
 OLLAMA_DEFAULT_HOST = "http://localhost:11434"
@@ -68,3 +69,15 @@ def init_message_repo() -> Optional[IMessageRepository]:
         return None
     logger.success("Хранилище Supabase готово")
     return repo
+
+
+def init_question_cache() -> QuestionCache | None:
+    """Кэш повторяющихся вопросов: экономит квоту, не требует внешних сервисов."""
+    if not settings.question_cache_enabled:
+        return None
+    cache = QuestionCache()
+    logger.success(
+        f"Кэш вопросов включён (ttl={settings.question_cache_ttl}с, "
+        f"max={settings.question_cache_max_items})"
+    )
+    return cache

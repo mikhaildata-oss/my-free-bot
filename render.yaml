@@ -33,3 +33,7 @@ services:
         value: "8"
       - key: GLOBAL_DAILY_REQUEST_BUDGET
         value: "80"
+      - key: AI_HISTORY_DEPTH
+        value: "5"
+      - key: QUESTION_CACHE_ENABLED
+        value: "true"

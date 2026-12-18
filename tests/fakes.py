@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import TelegramMethod
+from aiogram.methods import SendMessage, TelegramMethod
 from aiogram.types import Chat
 from aiogram.types import Message as TgMessage
 
@@ -26,10 +26,12 @@ class FakeAI(IAIAdapter):
         self.model = model
         self.calls = 0
         self.last_message: Message | None = None
+        self.last_history: list = []
 
     async def generate_response(self, user_message, history=None) -> str:
         self.calls += 1
         self.last_message = user_message
+        self.last_history = list(history or [])
         if self.fail:
             raise AIUnavailableError("квота исчерпана")
         return self.reply
@@ -45,24 +47,59 @@ class FakeRepo(IMessageRepository):
         self.rows: List[Dict[str, Any]] = []
         self.fail = fail
 
-    async def save(self, user_id, username, message_text, ai_response=None):
+    async def save(
+        self,
+        user_id,
+        username,
+        message_text,
+        ai_response=None,
+        telegram_message_id=None,
+    ):
         if self.fail:
             raise RuntimeError("db down")
-        self.rows.append(
-            {
-                "sender_id": user_id,
-                "username": username,
-                "text": message_text,
-                "ai_response": ai_response,
-            }
-        )
-        return len(self.rows)
+
+        # идемпотентность как в Supabase: повторный update не создаёт дубль
+        if telegram_message_id is not None:
+            for row in self.rows:
+                if (
+                    row["sender_id"] == user_id
+                    and row.get("telegram_message_id") == telegram_message_id
+                ):
+                    return row["id"]
+
+        row = {
+            "id": len(self.rows) + 1,
+            "sender_id": user_id,
+            "username": username,
+            "telegram_message_id": telegram_message_id,
+            "text": message_text,
+            "ai_response": ai_response,
+        }
+        self.rows.append(row)
+        return row["id"]
+
+    async def get_recent(self, user_id: int, limit: int = 5):
+        rows = [row for row in self.rows if row["sender_id"] == user_id][-limit:]
+        history = []
+        for row in rows:
+            if row.get("text"):
+                history.append({"role": "user", "content": row["text"]})
+            if row.get("ai_response"):
+                history.append({"role": "assistant", "content": row["ai_response"]})
+        return history
 
     async def get_total_count(self) -> int:
         return len(self.rows)
 
     async def get_user_message_count(self, user_id: int) -> int:
         return sum(1 for row in self.rows if row["sender_id"] == user_id)
+
+    async def delete_user_messages(self, user_id: int) -> int:
+        if self.fail:
+            raise RuntimeError("db down")
+        before = len(self.rows)
+        self.rows = [row for row in self.rows if row["sender_id"] != user_id]
+        return before - len(self.rows)
 
 
 class FakeSession(BaseSession):
@@ -102,10 +139,15 @@ class FakeSession(BaseSession):
     # --- удобные хелперы для ассертов ---
 
     def sent_texts(self) -> List[str]:
+        """Тексты только тех сообщений, которые увидит пользователь.
+
+        AnswerCallbackQuery тоже имеет поле text (всплывающая подсказка),
+        поэтому фильтруем по типу SendMessage.
+        """
         return [
             request.text
             for request in self.requests
-            if getattr(request, "text", None) is not None
+            if isinstance(request, SendMessage) and request.text is not None
         ]
 
     def reset(self) -> None:

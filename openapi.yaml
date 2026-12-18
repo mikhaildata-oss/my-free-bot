@@ -12,7 +12,7 @@ info:
     url: https://github.com/mikhaildata-oss/my-free-bot
   license:
     name: License not specified
-  version: 1.1.0
+  version: 1.2.0
 paths:
   /:
     get:
@@ -63,6 +63,22 @@ paths:
                 additionalProperties: true
                 type: object
                 title: Response Health Check Head Health Head
+  /health/deep:
+    get:
+      tags:
+      - service
+      summary: Глубокая проверка с запросом в базу
+      description: Проверяет не только живость процесса, но и доступность хранилища. Один такой пинг одновременно
+        будит Render и не даёт Supabase поставить проект на паузу после 7 дней без активности.
+      operationId: health_deep_health_deep_get
+      responses:
+        '200':
+          description: Сервис и хранилище отвечают
+          content:
+            application/json:
+              schema: {}
+        '503':
+          description: Хранилище недоступно
   /webhook:
     post:
       tags:

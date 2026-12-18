@@ -4,6 +4,10 @@ pydantic-settings>=2.1.0
 loguru>=0.7.0
 httpx>=0.26.0
 supabase>=2.3.0
-# 3.34+ требует Python 3.12+/pydantic 2.12 — на Python 3.11 ставим совместимую ветку
-aiogram>=3.7.0,<3.34
+# aiogram 3.33 добавил rich_text_union с pydantic.FailFast в Annotated-объединении.
+# На CPython 3.11 typing требует хешируемых метаданных -> TypeError: unhashable type: 'FailFast'
+# при импорте. Проверено: 3.32 работает, 3.33+ падает (независимо от версии pydantic).
+aiogram>=3.7.0,<3.33
+# Нижняя граница — требование supabase (storage3/postgrest); верхняя — совместимость с aiogram 3.32
+pydantic>=2.11.7,<2.12
 groq>=0.9.0

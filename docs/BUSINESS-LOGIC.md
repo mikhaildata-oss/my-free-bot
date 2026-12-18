@@ -20,13 +20,16 @@ flowchart TD
 
     KIND -->|"команда /start, /help, /stats"| CMD["Обычный ответ на команду<br/>(adapters/telegram/handlers.py)<br/>квота AI не тратится"]
     KIND -->|"нажатие кнопки"| BTN["Ответ на callback<br/>(callback_data: help_usage, help_about, stats)<br/>квота AI не тратится"]
-    KIND -->|"обычный текст"| LIM{"Личный лимит не превышен?<br/>6 в минуту, 20 в сутки"}
+    KIND -->|"обычный текст"| LIM{"Личный лимит не превышен?<br/>(middleware: 6 в минуту, 20 в сутки)"}
     KIND -->|"стикер, фото, голос"| SIL["Молчание<br/>(хендлер для F.text не срабатывает)"]
 
     LIM -->|"превышен"| LIM_NO["Вежливая просьба подождать<br/>(текст RATE_LIMIT_REPLY или DAILY_LIMIT_REPLY)<br/>в БД не пишем, AI не вызываем"]
-    LIM -->|"в норме"| BUD{"Общий бюджет бота есть?<br/>8 в минуту, 80 в сутки"}
+    LIM -->|"в норме"| BUD{"Общий бюджет бота есть?<br/>(middleware: 8 в минуту, 80 в сутки)"}
     BUD -->|"исчерпан"| BUD_NO["Сообщение об исчерпании<br/>(BUDGET_EXHAUSTED_REPLY)"]
-    BUD -->|"есть"| GEN["Генерация ответа<br/>(ProcessMessageUseCase.execute)"]
+    BUD -->|"есть"| HIST["Загрузка последних шагов диалога<br/>(messages.get_recent, AI_HISTORY_DEPTH)"]
+    HIST --> CACHE{"Такой вопрос уже задавали?<br/>(кэш в памяти процесса)"}
+    CACHE -->|"да"| CACHED["Ответ из кэша<br/>(модель не вызывается, квота цела)"]
+    CACHE -->|"нет"| GEN["Генерация ответа<br/>(ProcessMessageUseCase.execute)"]
 
     GEN --> PROVIDER{"Основной AI ответил?<br/>(Groq, openai/gpt-oss-20b)"}
     PROVIDER -->|"нет, ошибка или 429"| FALL{"Есть резервный AI?<br/>(OLLAMA_HOST задан)"}
@@ -36,6 +39,9 @@ flowchart TD
 
     OLL --> ANSWER
     OLL -->|"тоже ошибка"| GRACE
+    GEN --> CACHE_PUT["Запоминание ответа в кэше<br/>(кроме вежливого отказа)"]
+    CACHE_PUT --> ANSWER
+    CACHED --> ANSWER
     ANSWER --> SAVE["Сохранение пары вопрос+ответ<br/>(upsert users, insert messages)"]
     GRACE --> SAVE
     SAVE --> SEND{"Ответ длиннее 4000 символов?<br/>(settings.telegram_message_limit)"}
@@ -209,7 +215,45 @@ stateDiagram-v2
 
 ---
 
-## 10. Правила бизнес-логики (реестр)
+## 10. Сценарий S8 — «бот помнит, о чём говорили»
+
+Перед генерацией ответа бот достаёт из базы последние `AI_HISTORY_DEPTH` шагов (по умолчанию 5) и передаёт их модели как историю.
+
+```mermaid
+flowchart LR
+    A["Вопрос пользователя"] --> B["get_recent<br/>(messages where sender_id, order by created_at desc)"]
+    B --> C["Пара «вопрос + ответ» на каждый шаг<br/>(role user / assistant)"]
+    C --> D["Промпт с историей<br/>(GroqAdapter / OllamaAdapter)"]
+```
+
+Важно: история **не заменяет** сохранение — новый шаг всё равно пишется одной записью. Если база недоступна, история пустая и бот просто отвечает без контекста.
+
+## 11. Сценарий S9 — повторный вопрос не тратит квоту
+
+Кэш сравнивает нормализованный текст (регистр, пробелы, знаки в конце). При совпадении модель не вызывается, но пара всё равно сохраняется — статистика и `/stats` остаются честными.
+
+```mermaid
+flowchart TD
+    Q["Текст вопроса"] --> N["Нормализация<br/>нижний регистр, пробелы, пунктуация"]
+    N --> K{"Есть в кэше<br/>и не истёк TTL?"}
+    K -->|"да"| HIT["Ответ из кэша<br/>(AI не вызывается)"]
+    K -->|"нет"| MISS["Запрос к модели"]
+    MISS --> SAVE["Ответ в кэш<br/>(TTL 3600 с, максимум 200 записей)"]
+    HIT --> R["Ответ пользователю"]
+    SAVE --> R
+```
+
+Отдельное правило: **вежливый отказ не кэшируется**. Иначе временный сбой провайдера «залипал» бы на час и врал пользователям.
+
+## 12. Сценарий S10 — удаление своей истории
+
+1. `/delete_me` или кнопка «Удалить мою историю» → бот показывает подтверждение с двумя кнопками.
+2. `delete_confirm` → удаляются все строки пользователя (`messages where sender_id`), бот сообщает их количество.
+3. `delete_cancel` → ничего не меняется.
+
+Удаление необратимо и не затрагивает чужие записи.
+
+## 13. Правила бизнес-логики (реестр)
 
 | № | Правило | Реализация | Проверка |
 |---|---|---|---|
@@ -225,6 +269,12 @@ stateDiagram-v2
 | R10 | Вопрос и ответ сохраняются вместе | `SupabaseMessageRepository.save` | `test_process_message_saves_pair_question_and_answer` |
 | R11 | Без БД бот продолжает отвечать | `repo=None` в use case | `test_process_message_works_without_storage` |
 | R12 | Длинный ответ режется на части | `split_text` | `test_text_splitter_respects_limit` |
+| R13 | В промпт подставляются последние шаги диалога | `ProcessMessageUseCase._history` | `test_history_is_passed_to_ai_from_storage` |
+| R14 | Повторный вопрос не вызывает модель | `QuestionCache` | `test_repeated_question_is_answered_from_cache_without_ai_call` |
+| R15 | Вежливый отказ не кэшируется | `process_message.execute` | `test_cache_does_not_store_graceful_fallback` |
+| R16 | Повторный update не создаёт дубль в БД | `upsert ... on_conflict=sender_id,telegram_message_id` | `test_repeated_telegram_update_is_not_duplicated` |
+| R17 | `/delete_me` удаляет только свои записи | `DeleteMyDataUseCase` | `test_delete_my_data_removes_only_own_rows` |
+| R18 | Лимиты применяются middleware, а не вебхуком | `ThrottlingMiddleware` | `test_throttling_middleware_blocks_when_budget_is_spent` |
 
 ---
 

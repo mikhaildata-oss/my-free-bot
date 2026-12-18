@@ -18,21 +18,17 @@ from loguru import logger
 
 from adapters.telegram.handlers import build_router
 from application.services import ApplicationServices
-from bootstrap import init_ai_adapter, init_message_repo
+from bootstrap import init_ai_adapter, init_message_repo, init_question_cache
 from core.config import settings
-from core.prompts import (
-    BUDGET_EXHAUSTED_REPLY,
-    DAILY_LIMIT_REPLY,
-    RATE_LIMIT_REPLY,
-)
 from infrastructure.error_handler import ErrorHandlingMiddleware
+from infrastructure.middleware import ThrottlingMiddleware
 from infrastructure.rate_limit import (
     GlobalBudgetLimiter,
     SlidingWindowRateLimiter,
     UpdateDedupCache,
 )
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 
 @dataclass
@@ -44,6 +40,7 @@ class AppState:
     dp: Optional[Dispatcher] = None
     limiter: Optional[SlidingWindowRateLimiter] = None
     budget: Optional[GlobalBudgetLimiter] = None
+    cache: Optional[Any] = None
     dedup: UpdateDedupCache = field(default_factory=UpdateDedupCache)
 
 
@@ -56,7 +53,8 @@ async def lifespan(app: FastAPI):
 
     state.ai = init_ai_adapter()
     state.repo = init_message_repo()
-    state.services = ApplicationServices(state.ai, state.repo)
+    state.cache = init_question_cache()
+    state.services = ApplicationServices(state.ai, state.repo, state.cache)
     state.limiter = SlidingWindowRateLimiter(
         per_minute=settings.rate_limit_per_minute,
         per_day=settings.rate_limit_per_day,
@@ -70,6 +68,9 @@ async def lifespan(app: FastAPI):
         state.bot = Bot(token=settings.bot_token)
         state.dp = Dispatcher()
         state.dp.update.outer_middleware(ErrorHandlingMiddleware())
+        state.dp.update.outer_middleware(
+            ThrottlingMiddleware(limiter=state.limiter, budget=state.budget)
+        )
         state.dp.include_router(build_router(state.services))
         logger.success("Telegram Dispatcher готов")
     else:
@@ -156,6 +157,7 @@ async def health_check() -> dict:
         "storage": "supabase" if storage_ready else None,
         "telegram": bot_ready,
         "free_tier_budget_left": state.budget.remaining() if state.budget else None,
+        "question_cache": state.cache.stats() if state.cache else None,
     }
 
 
@@ -173,34 +175,36 @@ async def health_check_head() -> dict:
     return await health_check()
 
 
-def _extract_user(data: dict) -> Optional[dict]:
-    """Достаёт автора update из message или callback_query."""
-    for key in ("message", "edited_message", "callback_query"):
-        payload = data.get(key)
-        if isinstance(payload, dict):
-            author = payload.get("from")
-            if isinstance(author, dict):
-                return author
-    return None
-
-
-def _is_ai_request(data: dict) -> bool:
-    """Только свободный текст тратит квоту AI. /start, /help и кнопки — бесплатны."""
-    message = data.get("message") or data.get("edited_message")
-    if not isinstance(message, dict):
-        return False
-    text = (message.get("text") or "").strip()
-    return bool(text) and not text.startswith("/")
-
-
-def _chat_id(data: dict) -> Optional[int]:
-    message = data.get("message") or data.get("edited_message")
-    if isinstance(message, dict):
-        return (message.get("chat") or {}).get("id")
-    callback = data.get("callback_query")
-    if isinstance(callback, dict):
-        return (callback.get("message") or {}).get("chat", {}).get("id")
-    return None
+@app.get(
+    "/health/deep",
+    tags=["service"],
+    summary="Глубокая проверка с запросом в базу",
+    description=(
+        "Проверяет не только живость процесса, но и доступность хранилища. "
+        "Один такой пинг одновременно будит Render и не даёт Supabase поставить "
+        "проект на паузу после 7 дней без активности."
+    ),
+    responses={
+        200: {"description": "Сервис и хранилище отвечают"},
+        503: {"description": "Хранилище недоступно"},
+    },
+)
+async def health_deep() -> JSONResponse:
+    if state.repo is None:
+        return JSONResponse(
+            {"status": "degraded", "storage": None, "reason": "supabase not configured"},
+            status_code=503,
+        )
+    messages = await state.repo.get_total_count()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "storage": "supabase",
+            "messages": messages,
+            "ai": state.ai.get_model_name() if state.ai else None,
+            "free_tier_budget_left": state.budget.remaining() if state.budget else None,
+        }
+    )
 
 
 @app.post(
@@ -240,32 +244,7 @@ async def webhook(request: Request) -> JSONResponse:
     if isinstance(update_id, int) and state.dedup.is_duplicate(update_id):
         return JSONResponse({"status": "duplicate"})
 
-    # 3. Защита бесплатных квот. Проверяем только запросы, которые тратят AI-квоту.
-    if _is_ai_request(data):
-        user = _extract_user(data)
-        chat_id = _chat_id(data)
-
-        async def _reply(text: str) -> None:
-            if chat_id:
-                try:
-                    await state.bot.send_message(chat_id, text)
-                except Exception as exc:
-                    logger.warning(f"Не удалось отправить ответ о лимите: {exc}")
-
-        if user and isinstance(user.get("id"), int) and state.limiter:
-            verdict = state.limiter.check(user["id"])
-            if verdict != "ok":
-                await _reply(DAILY_LIMIT_REPLY if verdict == "day" else RATE_LIMIT_REPLY)
-                return JSONResponse({"status": "rate_limited", "reason": verdict})
-
-        if state.budget:
-            budget_verdict = state.budget.check()
-            if budget_verdict != "ok":
-                logger.warning(f"Общий бюджет AI исчерпан ({budget_verdict})")
-                await _reply(BUDGET_EXHAUSTED_REPLY)
-                return JSONResponse({"status": "budget_exhausted", "reason": budget_verdict})
-
-    # 4. Передаём update в aiogram — дальше работают обычные хендлеры.
+    # 3. Передаём update в aiogram — дальше работают обычные хендлеры.
     try:
         update = types.Update.model_validate(data)
         await state.dp.feed_webhook_update(state.bot, update)

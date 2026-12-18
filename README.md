@@ -13,10 +13,13 @@ Telegram-бот, который отвечает на вопросы с помо
 | Отвечает на любой текст через LLM (Groq, бесплатный тариф) | ✅ работает | `infrastructure/ai/groq_adapter.py` |
 | Резервный провайдер — локальная Ollama (без квот) | ✅ работает (нужен `OLLAMA_HOST`) | `infrastructure/ai/resilient_adapter.py` |
 | Сохраняет вопрос и ответ в Supabase одной записью | ✅ работает | `infrastructure/db/supabase_repo.py` |
+| Помнит последние шаги диалога (память диалога) | ✅ работает | `application/use_cases/process_message.py` |
+| Кэш повторяющихся вопросов — не тратит квоту AI | ✅ работает | `infrastructure/cache.py` |
+| `/delete_me` — удаление своей истории | ✅ работает | `adapters/telegram/handlers.py` |
+| `/health/deep` — проверка БД одним запросом | ✅ работает | `main.py` |
 | Команды `/start`, `/help`, `/stats` и inline-кнопки | ✅ работает | `adapters/telegram/handlers.py` |
-| Персональные лимиты и общий бюджет AI-квоты | ✅ работает | `infrastructure/rate_limit.py` |
+| Персональные лимиты и общий бюджет AI-квоты | ✅ работает | `infrastructure/middleware.py`, `rate_limit.py` |
 | Защита вебхука секретом и защита от дублей | ✅ работает | `main.py` |
-| Память диалога (контекст прошлых сообщений) | ⏳ в бэклоге | `ai_history_depth` уже есть в конфиге |
 | Режимы «творческий/точный» | ⏳ в бэклоге | — |
 | Оплата, подписки, реклама | ❌ не планируется | — |
 
@@ -28,7 +31,7 @@ Telegram-бот, который отвечает на вопросы с помо
 |---|---|---|
 | Язык | **Python 3.11** | стабильные колёса для всех зависимостей |
 | HTTP | **FastAPI + Uvicorn** | приём вебхука Telegram, `/health` для мониторинга |
-| Telegram | **aiogram 3.x** (`<3.34`, см. [почему](docs/ARCHITECTURE.md#9-контракт-api-и-зависимости)) | команды, кнопки, отправка ответов |
+| Telegram | **aiogram 3.x** (`<3.33`, см. [почему](docs/ARCHITECTURE.md#10-контракт-api-и-зависимости)) | команды, кнопки, отправка ответов |
 | LLM | **Groq SDK** (`openai/gpt-oss-20b`) | быстрый бесплатный инференс |
 | LLM-резерв | **Ollama** через `httpx` | локально, без квот и ключей |
 | БД | **Supabase** (Postgres + REST SDK) | история сообщений, бесплатный тариф |
@@ -76,7 +79,7 @@ python -m scripts.set_webhook https://<случайное>.trycloudflare.com
 
 ## Деплой на Render (бесплатный тариф)
 
-1. **Supabase**: создай проект → SQL Editor → выполни DDL из [docs/DATA-MODEL.md](docs/DATA-MODEL.md#ddl-для-supabase). Скопируй Project URL и `anon`/`service_role` key.
+1. **Supabase**: создай проект → SQL Editor → выполни [`migrations/001_init.sql`](migrations/001_init.sql) (для старой базы — `002_add_telegram_message_id.sql`). Скопируй Project URL и `service_role` key.
 2. **Groq**: получи ключ на [console.groq.com/keys](https://console.groq.com/keys) (карта не нужна).
 3. **Telegram**: создай бота у [@BotFather](https://t.me/BotFather), забери `BOT_TOKEN`.
 4. **Render**: New → Blueprint → подключи репозиторий, `render.yaml` подхватится сам. Заполни секреты (`GROQ_API_KEY`, `SUPABASE_URL`, `SUPABASE_KEY`, `BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`).
@@ -105,6 +108,8 @@ Render «усыпляет» бесплатный сервис через 15 ми
 | `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_PER_DAY` | нет | `6` / `20` | лимит на пользователя |
 | `GLOBAL_MINUTE_REQUEST_BUDGET` / `GLOBAL_DAILY_REQUEST_BUDGET` | нет | `8` / `80` | общий бюджет бота на вызовы AI |
 | `AI_MAX_TOKENS` / `AI_TEMPERATURE` | нет | `500` / `0.7` | бюджет токенов и «характер» ответа |
+| `AI_HISTORY_DEPTH` | нет | `5` | сколько прошлых шагов диалога подставлять в промпт |
+| `QUESTION_CACHE_ENABLED` / `QUESTION_CACHE_TTL` / `QUESTION_CACHE_MAX_ITEMS` | нет | `true` / `3600` / `200` | кэш повторяющихся вопросов |
 
 Полный список — `core/config.py`, шаблон — `.env.example`. Проверить, что подхватилось: `python -m debug_config` (ключи маскируются).
 
@@ -117,13 +122,14 @@ main.py                     FastAPI: /webhook, /health, проверки и ли
 bootstrap.py                composition root: выбор провайдеров и хранилища
 core/                       конфиг (config.py) и тексты бота (prompts.py)
 domain/                     сущности, порты, ошибки — без внешних зависимостей
-application/                use cases: «ответить и сохранить», «статистика»
-infrastructure/             реализации: Groq, Ollama, fallback, Supabase, лимиты
+application/                use cases: «ответить и сохранить», «статистика», «удалить историю»
+infrastructure/             Groq, Ollama, fallback, Supabase, кэш, лимиты, middleware
 adapters/telegram/          aiogram-хендлеры, клавиатуры, нарезка длинных ответов
 scripts/set_webhook.py      регистрация/снятие вебхука
 scripts/export_openapi.py   экспорт и проверка контракта openapi.yaml
+migrations/                 SQL-миграции схемы Supabase (001_init, 002_add_telegram_message_id)
 openapi.yaml                зафиксированный контракт API (Swagger)
-tests/                      68 тестов: юнит, BDD (features/), контракт
+tests/                      107 тестов: юнит, BDD (features/), контракт
 .github/workflows/ci.yml    линтер, тесты, покрытие, контракт
 docs/                       продуктовая и техническая документация
 ```
@@ -132,7 +138,7 @@ docs/                       продуктовая и техническая д�
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q                                   # 68 тестов: юнит + BDD + контракт
+python -m pytest -q                                   # 107 тестов: юнит + BDD + контракт
 python -m pytest -q --cov --cov-report=term-missing   # покрытие 94% (порог 88%)
 ruff check .                                          # линтер
 python -m scripts.export_openapi --check              # контракт API актуален
@@ -141,7 +147,7 @@ python -m scripts.export_openapi --check              # контракт API а�
 Что именно проверяется — в [docs/TESTING.md](docs/TESTING.md):
 
 - **юнит-тесты** — порты и адаптеры, формулы лимитов, деградация без БД;
-- **BDD-сценарии** — `tests/features/bot.feature`, текст на русском, 14 сценариев по правилам R1–R12;
+- **BDD-сценарии** — `tests/features/bot.feature`, текст на русском, 18 сценариев по правилам R1–R18;
 - **контрактные тесты** — `openapi.yaml` сверяется с приложением;
 - **CI** — `.github/workflows/ci.yml`, Python 3.11 (блокирующе) и 3.12 (информативно).
 
@@ -178,7 +184,7 @@ python -m scripts.export_openapi --check              # контракт API а�
 ## Ограничения (честно)
 
 - **Один инстанс.** Лимиты и антидубль живут в памяти процесса — на Render free это ровно один инстанс, для масштабирования нужен Redis.
-- **Нет памяти диалога.** Каждый вопрос обрабатывается без истории (поле `ai_history_depth` зарезервировано).
+- **Кэш и лимиты живут в памяти процесса.** После рестарта счётчики и кэш обнуляются.
 - **Supabase free** — 500 МБ и авто-пауза проекта после 7 дней без запросов; при переполнении история перестанет писаться.
 - **Groq free** — квота считается на организацию, поэтому «много ключей» не увеличивает лимит (и это прямо запрещено правилами провайдера).
 - Лицензия в репозитории не указана — по умолчанию все права сохранены.

@@ -1,6 +1,7 @@
 """Юнит-тесты бизнес-логики на фейковых портах (без сети и без БД)."""
 
 import pytest
+from aiogram import types
 
 from application.services import ApplicationServices
 from application.use_cases.get_stats import GetStatsUseCase
@@ -8,6 +9,8 @@ from application.use_cases.process_message import ProcessMessageUseCase
 from core.prompts import GRACEFUL_FALLBACK
 from domain.entities import Message
 from infrastructure.ai.resilient_adapter import FallbackAIAdapter
+from infrastructure.middleware import ThrottlingMiddleware, is_ai_request
+from infrastructure.rate_limit import GlobalBudgetLimiter, SlidingWindowRateLimiter
 from tests.fakes import FakeAI, FakeRepo
 
 
@@ -83,37 +86,72 @@ def test_global_budget_limits_whole_bot_not_per_user():
     assert budget.remaining()["minute"] == 0
 
 
+def _update(text=None, callback_data=None, update_id=1):
+    if callback_data is not None:
+        return types.Update(
+            update_id=update_id,
+            callback_query=types.CallbackQuery(
+                id=str(update_id),
+                from_user=types.User(id=1, is_bot=False, first_name="T"),
+                chat_instance="1",
+                data=callback_data,
+            ),
+        )
+    return types.Update(
+        update_id=update_id,
+        message=types.Message(
+            message_id=update_id,
+            date=0,
+            chat=types.Chat(id=1, type="private"),
+            from_user=types.User(id=1, is_bot=False, first_name="T"),
+            text=text,
+        ),
+    )
+
+
 def test_commands_do_not_consume_ai_quota():
-    from main import _is_ai_request
-
-    assert _is_ai_request({"message": {"text": "привет"}}) is True
-    assert _is_ai_request({"message": {"text": "/start"}}) is False
-    assert _is_ai_request({"callback_query": {"data": "stats"}}) is False
+    assert is_ai_request(_update("привет")) is True
+    assert is_ai_request(_update("/start")) is False
+    assert is_ai_request(_update(callback_data="stats")) is False
 
 
-def test_webhook_enforces_global_budget(monkeypatch):
-    from fastapi.testclient import TestClient
+@pytest.mark.asyncio
+async def test_throttling_middleware_blocks_when_budget_is_spent():
+    budget = GlobalBudgetLimiter(per_minute=10, per_day=1)
+    middleware = ThrottlingMiddleware(
+        limiter=SlidingWindowRateLimiter(per_minute=10, per_day=10), budget=budget
+    )
+    calls = []
 
-    from core.config import settings
-    from infrastructure.rate_limit import GlobalBudgetLimiter
-    from main import app, state
+    async def handler(event, data):
+        calls.append(event)
+        return "handled"
 
-    monkeypatch.setattr(settings, "bot_token", "123456:AAHfake-token_for_tests_only")
-    monkeypatch.setattr(settings, "telegram_webhook_secret", "")
+    class FakeBot:
+        def __init__(self):
+            self.sent = []
 
-    with TestClient(app) as client:
-        state.budget = GlobalBudgetLimiter(per_minute=1, per_day=1)
-        payload = {
-            "update_id": 999,
-            "message": {
-                "message_id": 1,
-                "date": 0,
-                "chat": {"id": 1, "type": "private"},
-                "from": {"id": 1, "is_bot": False, "first_name": "T"},
-                "text": "привет",
-            },
-        }
-        assert client.post("/webhook", json=payload).status_code == 200
-        payload["update_id"] = 1000
-        second = client.post("/webhook", json=payload)
-        assert second.json()["status"] == "budget_exhausted"
+        async def send_message(self, chat_id, text):
+            self.sent.append((chat_id, text))
+
+    bot = FakeBot()
+    data = {"bot": bot}
+
+    assert await middleware(handler, _update("первый"), data) == "handled"
+    assert await middleware(handler, _update("второй", update_id=2), data) is None
+    assert len(calls) == 1
+    assert "лимит AI на весь бот исчерпан" in bot.sent[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_throttling_middleware_lets_commands_through():
+    middleware = ThrottlingMiddleware(
+        limiter=SlidingWindowRateLimiter(per_minute=1, per_day=1),
+        budget=GlobalBudgetLimiter(per_minute=1, per_day=1),
+    )
+
+    async def handler(event, data):
+        return "handled"
+
+    assert await middleware(handler, _update("/start"), {}) == "handled"
+    assert await middleware(handler, _update("/help", update_id=2), {}) == "handled"
