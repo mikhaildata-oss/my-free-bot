@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    # 3.11 — целевая версия (Render/Docker). 3.12 проверяется как кандидат на переезд:
+    # после него можно снять пин aiogram<3.34 (см. docs/ARCHITECTURE.md, раздел «Зависимости»).
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.python-version == '3.12' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Установка зависимостей
+        run: pip install -r requirements-dev.txt
+
+      - name: Линтер
+        run: ruff check .
+
+      - name: Контракт OpenAPI актуален
+        run: python -m scripts.export_openapi --check
+
+      - name: Тесты с покрытием
+        run: python -m pytest -q --cov --cov-report=term-missing
+
+      - name: Проверка синтаксиса всех модулей
+        run: python -m compileall -q core domain application infrastructure adapters main.py bootstrap.py

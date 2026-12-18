@@ -1,0 +1,35 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = [".venv", "venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "BLE", "N"]
+ignore = [
+    "BLE001",  # широкий except — это осознанная защита от падения бота
+    "N999",    # каталог репозитория my-free-bot не является валидным именем модуля
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["."]
+omit = [
+    "tests/*",
+    "scripts/*",
+    "debug_config.py",
+    ".venv/*",
+]
+
+[tool.coverage.report]
+fail_under = 88
+skip_covered = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+    "if TYPE_CHECKING:",
+]

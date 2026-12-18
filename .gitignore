@@ -1,5 +1,29 @@
-__pycache__/
-*.pyc
+# --- Секреты (никогда не коммитить) ---
 .env
+.env.*
+!.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
 venv/
+.venv/
+
+# --- Тесты/качество ---
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Локальные инструменты и артефакты ---
+cloudflared
+cloudflared.exe
+*.exe
+debug.log
+*.log
+
+# --- ОС/IDE ---
 .DS_Store
+.idea/
+.vscode/

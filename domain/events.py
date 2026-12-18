@@ -1,5 +1,7 @@
 from dataclasses import dataclass
+
 from .entities import Message
+
 
 @dataclass
 class UserMessageReceived:
