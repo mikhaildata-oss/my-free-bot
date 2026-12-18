@@ -1,18 +1,24 @@
-# Явно указываем Python 3.11 (стабильная версия с колёсами для всех зависимостей)
+# Python 3.11 — стабильные колёса для всех зависимостей
 FROM python:3.11-slim
 
-# Рабочая директория
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PORT=10000
+
 WORKDIR /app
 
-# Копируем зависимости и устанавливаем их
+# Сначала зависимости — слой кэшируется между сборками
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Копируем весь код
+# Затем код
 COPY . .
 
-# Открываем порт (Render сам передаст $PORT)
+# Непривилегированный пользователь
+RUN useradd --create-home --uid 10001 appuser && chown -R appuser:appuser /app
+USER appuser
+
 EXPOSE 10000
 
-# Команда запуска (uvicorn через gunicorn для продакшена)
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "10000"]
+# $PORT подставляет хостинг (Render/Railway/Fly), локально работает 10000
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"]

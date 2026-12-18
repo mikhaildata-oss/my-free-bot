@@ -1,13 +1,25 @@
-﻿from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
-@dataclass
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass(slots=True)
 class Message:
+    """Сущность «Сообщение пользователя» — ядро домена, без зависимостей от БД и SDK.
+
+    Физическое представление (таблица `messages` в Supabase):
+        user_id   -> sender_id      (bigint)
+        username  -> username в таблице users
+        text      -> text           (text)
+        message_id-> id             (bigint identity, заполняется БД)
+        created_at-> created_at     (timestamptz)
     """
-    Entity: Сообщение пользователя (чистая архитектура — ядро домена).
-    """
+
     user_id: int
     text: str
     username: str = "unknown"
     message_id: int | None = None
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=_utc_now)

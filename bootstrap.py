@@ -1,19 +1,70 @@
-﻿import os
-from core.config import settings, AIProvider
+"""Composition root: единственное место, где выбираются конкретные реализации.
+
+Слои выше (application, adapters) видят только порты из domain/ports.py.
+"""
+
+from typing import Optional
+
+from loguru import logger
+
+from core.config import AIProvider, settings
+from domain.ports import IAIAdapter, IMessageRepository
 from infrastructure.ai.groq_adapter import GroqAdapter
 from infrastructure.ai.ollama_adapter import OllamaAdapter
+from infrastructure.ai.resilient_adapter import FallbackAIAdapter
 from infrastructure.db.supabase_repo import SupabaseMessageRepository
-from domain.ports import IAIAdapter, IMessageRepository
 
-def init_ai_adapter() -> IAIAdapter:
-    match settings.ai_provider:
-        case AIProvider.OLLAMA:
-            print("🔧 AI Provider: Ollama (Local)")
-            return OllamaAdapter()
-        case _:
-            print("🚀 AI Provider: Groq (Production)")
-            return GroqAdapter()
+OLLAMA_DEFAULT_HOST = "http://localhost:11434"
 
-def init_message_repo() -> IMessageRepository:
-    print("🗄️ Message Repository: Supabase")
-    return SupabaseMessageRepository()
+
+def _build_groq() -> Optional[IAIAdapter]:
+    try:
+        return GroqAdapter()
+    except Exception as exc:
+        logger.warning(f"Groq недоступен при старте: {exc}")
+        return None
+
+
+def _build_ollama() -> Optional[IAIAdapter]:
+    try:
+        return OllamaAdapter(host=settings.ollama_host or OLLAMA_DEFAULT_HOST)
+    except Exception as exc:
+        logger.warning(f"Ollama недоступен при старте: {exc}")
+        return None
+
+
+def init_ai_adapter() -> Optional[IAIAdapter]:
+    """Собирает цепочку «основной провайдер → резервный провайдер → вежливый отказ».
+
+    Резервный провайдер подключается только если он реально сконфигурирован:
+    локальная Ollama на хостинге недоступна, поэтому там цепочка короткая.
+    """
+    if settings.ai_provider is AIProvider.OLLAMA:
+        primary = _build_ollama()
+        secondary = _build_groq() if settings.enable_ai_fallback else None
+    else:
+        primary = _build_groq()
+        secondary = (
+            _build_ollama()
+            if settings.enable_ai_fallback and settings.ollama_configured
+            else None
+        )
+
+    if primary is None and secondary is None:
+        logger.error("Ни один AI-провайдер не сконфигурирован — /webhook будет отвечать 503")
+        return None
+
+    if primary is None:
+        primary, secondary = secondary, None
+
+    adapter: IAIAdapter = FallbackAIAdapter(primary, secondary)
+    logger.success(f"AI готов: {adapter.get_model_name()}")
+    return adapter
+
+
+def init_message_repo() -> Optional[IMessageRepository]:
+    repo = SupabaseMessageRepository()
+    if repo.client is None:  # без ключей работаем без истории, но не падаем
+        return None
+    logger.success("Хранилище Supabase готово")
+    return repo

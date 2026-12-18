@@ -1,76 +1,212 @@
-﻿import os
+"""Единственная точка входа: FastAPI-приложение + вебхук Telegram.
+
+Схема: Telegram → POST /webhook → aiogram Dispatcher → use case → Groq/Ollama → Supabase.
+Подробно: docs/ARCHITECTURE.md.
+"""
+
+import os
+import sys
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
 import uvicorn
-from fastapi import FastAPI, Request, HTTPException
+from aiogram import Bot, Dispatcher, types
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
-import httpx
+
+from adapters.telegram.handlers import register_handlers
+from application.services import ApplicationServices
 from bootstrap import init_ai_adapter, init_message_repo
-from domain.ports import IAIAdapter, IMessageRepository
-from domain.entities import Message
+from core.config import settings
+from core.prompts import (
+    BUDGET_EXHAUSTED_REPLY,
+    DAILY_LIMIT_REPLY,
+    RATE_LIMIT_REPLY,
+)
+from infrastructure.error_handler import ErrorHandlingMiddleware
+from infrastructure.rate_limit import (
+    GlobalBudgetLimiter,
+    SlidingWindowRateLimiter,
+    UpdateDedupCache,
+)
 
-app = FastAPI(title="My Free Bot", version="1.0")
-ai_adapter: IAIAdapter | None = None
-msg_repo: IMessageRepository | None = None
+VERSION = "1.1.0"
 
-@app.on_event("startup")
-async def startup_event():
-    global ai_adapter, msg_repo
+
+@dataclass
+class AppState:
+    ai: Optional[Any] = None
+    repo: Optional[Any] = None
+    services: Optional[ApplicationServices] = None
+    bot: Optional[Bot] = None
+    dp: Optional[Dispatcher] = None
+    limiter: Optional[SlidingWindowRateLimiter] = None
+    budget: Optional[GlobalBudgetLimiter] = None
+    dedup: UpdateDedupCache = field(default_factory=UpdateDedupCache)
+
+
+state = AppState()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     logger.info("Bootstrapping bot...")
-    ai_adapter = init_ai_adapter()
-    msg_repo = init_message_repo()
-    if ai_adapter:
-        logger.success(f"AI Adapter ready: {ai_adapter.get_model_name()}")
-    if msg_repo:
-        logger.success("Message Repository ready")
+
+    state.ai = init_ai_adapter()
+    state.repo = init_message_repo()
+    state.services = ApplicationServices(state.ai, state.repo)
+    state.limiter = SlidingWindowRateLimiter(
+        per_minute=settings.rate_limit_per_minute,
+        per_day=settings.rate_limit_per_day,
+    )
+    state.budget = GlobalBudgetLimiter(
+        per_minute=settings.global_minute_request_budget,
+        per_day=settings.global_daily_request_budget,
+    )
+
+    if settings.bot_token:
+        state.bot = Bot(token=settings.bot_token)
+        state.dp = Dispatcher()
+        state.dp.update.outer_middleware(ErrorHandlingMiddleware())
+        register_handlers(state.dp, state.services)
+        logger.success("Telegram Dispatcher готов")
+    else:
+        logger.warning("BOT_TOKEN не задан — вебхук принимать некому (/webhook вернёт 503)")
+
+    if not settings.telegram_webhook_secret:
+        logger.warning(
+            "TELEGRAM_WEBHOOK_SECRET не задан — вебхук принимает любые запросы. "
+            "Задай секрет и зарегистрируй его через scripts/set_webhook.py"
+        )
+
+    yield
+
+    if state.bot is not None:
+        await state.bot.session.close()
+    if state.ai is not None and hasattr(state.ai, "aclose"):
+        await state.ai.aclose()
+    logger.info("Bot stopped")
+
+
+app = FastAPI(title="My Free Bot", version=VERSION, lifespan=lifespan)
+
+
+@app.get("/")
+async def root() -> dict:
+    return {
+        "service": "my-free-bot",
+        "version": VERSION,
+        "docs": "/docs",
+        "health": "/health",
+    }
+
 
 @app.api_route("/health", methods=["GET", "HEAD"])
-async def health_check():
-    return {"status": "healthy", "ai": ai_adapter.get_model_name() if ai_adapter else "init"}
+async def health_check() -> dict:
+    ai_ready = state.ai is not None
+    storage_ready = state.repo is not None
+    bot_ready = state.bot is not None
+    return {
+        "status": "healthy" if (ai_ready and bot_ready) else "degraded",
+        "ai": state.ai.get_model_name() if ai_ready else None,
+        "storage": "supabase" if storage_ready else None,
+        "telegram": bot_ready,
+        "free_tier_budget_left": state.budget.remaining() if state.budget else None,
+    }
 
-async def send_telegram_message(chat_id: int, text: str):
-    bot_token = os.getenv("BOT_TOKEN", "")
-    if not bot_token:
-        logger.warning("BOT_TOKEN not set")
-        return
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"})
-            logger.info(f"Sent to TG: {chat_id}")
-    except Exception as e:
-        logger.error(f"TG send error: {e}")
+
+def _extract_user(data: dict) -> Optional[dict]:
+    """Достаёт автора update из message или callback_query."""
+    for key in ("message", "edited_message", "callback_query"):
+        payload = data.get(key)
+        if isinstance(payload, dict):
+            author = payload.get("from")
+            if isinstance(author, dict):
+                return author
+    return None
+
+
+def _is_ai_request(data: dict) -> bool:
+    """Только свободный текст тратит квоту AI. /start, /help и кнопки — бесплатны."""
+    message = data.get("message") or data.get("edited_message")
+    if not isinstance(message, dict):
+        return False
+    text = (message.get("text") or "").strip()
+    return bool(text) and not text.startswith("/")
+
+
+def _chat_id(data: dict) -> Optional[int]:
+    message = data.get("message") or data.get("edited_message")
+    if isinstance(message, dict):
+        return (message.get("chat") or {}).get("id")
+    callback = data.get("callback_query")
+    if isinstance(callback, dict):
+        return (callback.get("message") or {}).get("chat", {}).get("id")
+    return None
+
 
 @app.post("/webhook")
-async def webhook(request: Request):
-    if not ai_adapter or not msg_repo:
-        raise HTTPException(status_code=500, detail="Not initialized")
+async def webhook(request: Request) -> JSONResponse:
+    # 1. Проверка секрета: без неё кто угодно может слать боту поддельные update.
+    if settings.telegram_webhook_secret:
+        provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if provided != settings.telegram_webhook_secret:
+            logger.warning("Отклонён вебхук с неверным секретом")
+            raise HTTPException(status_code=403, detail="forbidden")
+
+    if state.dp is None or state.bot is None:
+        raise HTTPException(status_code=503, detail="bot not initialized")
+
     try:
         data = await request.json()
-        if "message" not in data or "text" not in data.get("message", {}):
-            return JSONResponse({"status": "ignored"})
-        msg_data = data["message"]
-        text = msg_data.get("text", "").strip()
-        if not text:
-            return JSONResponse({"status": "ignored"})
-        user_id = msg_data.get("from", {}).get("id")
-        username = msg_data.get("from", {}).get("username", "unknown")
-        chat_id = msg_data.get("chat", {}).get("id")
-        logger.info(f"WEBHOOK: User={user_id}, Text='{text[:30]}...'")
-        
-        user_msg = Message(user_id=user_id, text=text, username=username)
-        response_text = await ai_adapter.generate_response(user_msg, history=[])
-        logger.info(f"AI: {response_text[:50]}...")
-        
-        # SAVE BOTH USER MSG AND AI RESPONSE
-        msg_id = await msg_repo.save(user_id=user_id, username=username, message_text=text, ai_response=response_text)
-        logger.info(f"SAVED: ID={msg_id}")
-        
-        await send_telegram_message(chat_id, response_text)
-        return JSONResponse({"status": "ok", "msg_id": msg_id})
-    except Exception as e:
-        logger.error(f"Webhook error: {e}")
-        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid json")
+
+    # 2. Идемпотентность: Telegram повторяет доставку, если не получил 200 быстро.
+    update_id = data.get("update_id")
+    if isinstance(update_id, int) and state.dedup.is_duplicate(update_id):
+        return JSONResponse({"status": "duplicate"})
+
+    # 3. Защита бесплатных квот. Проверяем только запросы, которые тратят AI-квоту.
+    if _is_ai_request(data):
+        user = _extract_user(data)
+        chat_id = _chat_id(data)
+
+        async def _reply(text: str) -> None:
+            if chat_id:
+                try:
+                    await state.bot.send_message(chat_id, text)
+                except Exception as exc:
+                    logger.warning(f"Не удалось отправить ответ о лимите: {exc}")
+
+        if user and isinstance(user.get("id"), int) and state.limiter:
+            verdict = state.limiter.check(user["id"])
+            if verdict != "ok":
+                await _reply(DAILY_LIMIT_REPLY if verdict == "day" else RATE_LIMIT_REPLY)
+                return JSONResponse({"status": "rate_limited", "reason": verdict})
+
+        if state.budget:
+            budget_verdict = state.budget.check()
+            if budget_verdict != "ok":
+                logger.warning(f"Общий бюджет AI исчерпан ({budget_verdict})")
+                await _reply(BUDGET_EXHAUSTED_REPLY)
+                return JSONResponse({"status": "budget_exhausted", "reason": budget_verdict})
+
+    # 4. Передаём update в aiogram — дальше работают обычные хендлеры.
+    try:
+        update = types.Update.model_validate(data)
+        await state.dp.feed_webhook_update(state.bot, update)
+    except Exception as exc:
+        # Отвечаем 200, чтобы Telegram не зациклил повторные доставки.
+        logger.error(f"Ошибка обработки update: {type(exc).__name__}: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)})
+
+    return JSONResponse({"status": "ok"})
+
 
 if __name__ == "__main__":
+    logger.remove()
+    logger.add(sys.stdout, level="INFO")
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8000)))
-

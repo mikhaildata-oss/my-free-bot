@@ -1,9 +1,9 @@
-﻿fastapi>=0.109.0
+fastapi>=0.109.0
 uvicorn[standard]>=0.27.0
 pydantic-settings>=2.1.0
 loguru>=0.7.0
 httpx>=0.26.0
 supabase>=2.3.0
-aiogram>=3.3.0
-groq>=0.4.0
-groq>=0.4.0
+# 3.34+ требует Python 3.12+/pydantic 2.12 — на Python 3.11 ставим совместимую ветку
+aiogram>=3.7.0,<3.34
+groq>=0.9.0

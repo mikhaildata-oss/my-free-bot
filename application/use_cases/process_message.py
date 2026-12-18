@@ -1,22 +1,32 @@
-import sys
-from domain.ports import IAIProvider, IMessageRepository
+from typing import Optional, Tuple
+
 from domain.entities import Message
+from domain.ports import IAIAdapter, IMessageRepository
+
 
 class ProcessMessageUseCase:
-    def __init__(self, ai: IAIProvider, repo: IMessageRepository):
+    """Сценарий «пользователь написал — бот ответил и всё записал».
+
+    Шаги:
+      1. AI генерирует ответ (с деградацией, если провайдер недоступен).
+      2. Пара «вопрос + ответ» сохраняется в хранилище одним вызовом.
+      3. Ответ возвращается транспорту (Telegram).
+    """
+
+    def __init__(self, ai: IAIAdapter, repo: Optional[IMessageRepository] = None):
         self.ai = ai
         self.repo = repo
 
-    async def execute(self, message: Message) -> str:
-        # 🔥 ЛОГ 4: ВХОД В ЮЗКЕЙС
-        print(f"🚨 USE_CASE_EXECUTE: text='{message.text[:20]}...'", flush=True)
-        
-        # 🔥 ЛОГ 5: ПЕРЕД СОХРАНЕНИЕМ
-        print(f"🚨 CALLING repo.save()...", flush=True)
-        
-        # Пробуем сохранить
-        await self.repo.save(message)
-        
-        print(f"🚨 AFTER repo.save()", flush=True)
-        
-        return await self.ai.generate_response(message.text)
+    async def execute(self, message: Message) -> Tuple[str, Optional[int]]:
+        response = await self.ai.generate_response(message, history=[])
+
+        message_id: Optional[int] = None
+        if self.repo is not None:
+            message_id = await self.repo.save(
+                user_id=message.user_id,
+                username=message.username,
+                message_text=message.text,
+                ai_response=response,
+            )
+
+        return response, message_id
