@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from adapters.telegram.handlers import register_handlers
+from adapters.telegram.handlers import build_router
 from application.services import ApplicationServices
 from bootstrap import init_ai_adapter, init_message_repo
 from core.config import settings
@@ -70,7 +70,7 @@ async def lifespan(app: FastAPI):
         state.bot = Bot(token=settings.bot_token)
         state.dp = Dispatcher()
         state.dp.update.outer_middleware(ErrorHandlingMiddleware())
-        register_handlers(state.dp, state.services)
+        state.dp.include_router(build_router(state.services))
         logger.success("Telegram Dispatcher готов")
     else:
         logger.warning("BOT_TOKEN не задан — вебхук принимать некому (/webhook вернёт 503)")
@@ -90,10 +90,43 @@ async def lifespan(app: FastAPI):
     logger.info("Bot stopped")
 
 
-app = FastAPI(title="My Free Bot", version=VERSION, lifespan=lifespan)
+OPENAPI_TAGS = [
+    {
+        "name": "service",
+        "description": "Служебные эндпоинты: проверка живости и метаданные сервиса.",
+    },
+    {
+        "name": "telegram",
+        "description": (
+            "Вебхук Telegram Bot API. Регистрируется через scripts/set_webhook.py. "
+            "Запросы без корректного заголовка X-Telegram-Bot-Api-Secret-Token отклоняются."
+        ),
+    },
+]
+
+app = FastAPI(
+    title="My Free Bot",
+    version=VERSION,
+    lifespan=lifespan,
+    summary="AI-ассистент в Telegram на бесплатном стеке",
+    description=(
+        "Бот отвечает на сообщения через LLM (Groq free tier, резерв — локальная Ollama), "
+        "сохраняет пары «вопрос + ответ» в Supabase и защищает бесплатную квоту "
+        "персональными лимитами и общим бюджетом.\n\n"
+        "Документация проекта: README.md и каталог docs/. Контракт API: openapi.yaml."
+    ),
+    openapi_tags=OPENAPI_TAGS,
+    contact={"name": "my-free-bot", "url": "https://github.com/mikhaildata-oss/my-free-bot"},
+    license_info={"name": "License not specified"},
+)
 
 
-@app.get("/")
+@app.get(
+    "/",
+    tags=["service"],
+    summary="Метаданные сервиса",
+    description="Точка входа для человека: версия, ссылка на Swagger и health-check.",
+)
 async def root() -> dict:
     return {
         "service": "my-free-bot",
@@ -103,7 +136,16 @@ async def root() -> dict:
     }
 
 
-@app.api_route("/health", methods=["GET", "HEAD"])
+@app.get(
+    "/health",
+    tags=["service"],
+    summary="Проверка живости",
+    description=(
+        "Возвращает статус сервиса, используемую модель, хранилище и остаток "
+        "бесплатного бюджета AI. Используется UptimeRobot и health-check Render."
+    ),
+    responses={200: {"description": "Сервис отвечает, статус healthy или degraded"}},
+)
 async def health_check() -> dict:
     ai_ready = state.ai is not None
     storage_ready = state.repo is not None
@@ -115,6 +157,20 @@ async def health_check() -> dict:
         "telegram": bot_ready,
         "free_tier_budget_left": state.budget.remaining() if state.budget else None,
     }
+
+
+@app.head(
+    "/health",
+    tags=["service"],
+    summary="Проверка живости (HEAD)",
+    description=(
+        "Облегчённая проверка для мониторинга: тот же статус, без тела ответа. "
+        "Используется UptimeRobot, чтобы не тратить трафик."
+    ),
+    responses={200: {"description": "Сервис отвечает"}},
+)
+async def health_check_head() -> dict:
+    return await health_check()
 
 
 def _extract_user(data: dict) -> Optional[dict]:
@@ -147,7 +203,22 @@ def _chat_id(data: dict) -> Optional[int]:
     return None
 
 
-@app.post("/webhook")
+@app.post(
+    "/webhook",
+    tags=["telegram"],
+    summary="Приём обновлений Telegram",
+    description=(
+        "Принимает update от Telegram, проверяет секрет и дубликаты, применяет лимиты "
+        "и передаёт сообщение в aiogram Dispatcher. Всегда отвечает 200 на валидный "
+        "update, чтобы Telegram не зациклил повторные доставки."
+    ),
+    responses={
+        200: {"description": "ok, duplicate, rate_limited или budget_exhausted"},
+        400: {"description": "Тело запроса не является JSON"},
+        403: {"description": "Неверный X-Telegram-Bot-Api-Secret-Token"},
+        503: {"description": "Бот не инициализирован (нет BOT_TOKEN)"},
+    },
+)
 async def webhook(request: Request) -> JSONResponse:
     # 1. Проверка секрета: без неё кто угодно может слать боту поддельные update.
     if settings.telegram_webhook_secret:

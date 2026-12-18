@@ -44,12 +44,18 @@ def _user_or_none(message: TgMessage):
     return message.from_user
 
 
-def register_handlers(dp: Router, services: Optional[ApplicationServices] = None) -> None:
-    @dp.message(Command("start"))
+def build_router(services: Optional[ApplicationServices] = None) -> Router:
+    """Собирает Router с хендлерами (идиоматично для aiogram 3).
+
+    Фабрика, а не глобальный объект: тесты создают изолированный Router
+    с фейковыми AI и репозиторием, не трогая продакшн-состояние.
+    """
+    router = Router(name="telegram")
+    @router.message(Command("start"))
     async def cmd_start(message: TgMessage) -> None:
         await message.answer(START_TEXT, parse_mode="HTML")
 
-    @dp.message(Command("help"))
+    @router.message(Command("help"))
     async def cmd_help(message: TgMessage) -> None:
         await message.answer(
             HELP_TEXT,
@@ -57,7 +63,7 @@ def register_handlers(dp: Router, services: Optional[ApplicationServices] = None
             reply_markup=keyboards.get_help_keyboard(),
         )
 
-    @dp.message(Command("stats"))
+    @router.message(Command("stats"))
     async def cmd_stats(message: TgMessage) -> None:
         user = _user_or_none(message)
         if user is None or services is None:
@@ -72,7 +78,7 @@ def register_handlers(dp: Router, services: Optional[ApplicationServices] = None
             parse_mode="HTML",
         )
 
-    @dp.message(F.text & ~F.text.startswith("/"))
+    @router.message(F.text & ~F.text.startswith("/"))
     async def handle_ai(message: TgMessage) -> None:
         user = _user_or_none(message)
         if user is None or services is None or services.process_message is None:
@@ -95,17 +101,17 @@ def register_handlers(dp: Router, services: Optional[ApplicationServices] = None
         for chunk in split_text(response):
             await message.answer(chunk)
 
-    @dp.callback_query(F.data == "help_usage")
+    @router.callback_query(F.data == "help_usage")
     async def cb_help_usage(callback: CallbackQuery) -> None:
         await callback.message.answer(HELP_TEXT, parse_mode="HTML")
         await callback.answer()
 
-    @dp.callback_query(F.data == "help_about")
+    @router.callback_query(F.data == "help_about")
     async def cb_help_about(callback: CallbackQuery) -> None:
         await callback.message.answer(ABOUT_TEXT, parse_mode="HTML")
         await callback.answer()
 
-    @dp.callback_query(F.data == "stats")
+    @router.callback_query(F.data == "stats")
     async def cb_stats(callback: CallbackQuery) -> None:
         if services is None:
             await callback.answer("Статистика недоступна", show_alert=True)
@@ -115,3 +121,5 @@ def register_handlers(dp: Router, services: Optional[ApplicationServices] = None
             f"📊 Всего: {stats['total_messages']} · твоих: {stats['user_messages']}"
         )
         await callback.answer()
+
+    return router

@@ -7,50 +7,8 @@ from application.use_cases.get_stats import GetStatsUseCase
 from application.use_cases.process_message import ProcessMessageUseCase
 from core.prompts import GRACEFUL_FALLBACK
 from domain.entities import Message
-from domain.errors import AIUnavailableError
-from domain.ports import IAIAdapter, IMessageRepository
 from infrastructure.ai.resilient_adapter import FallbackAIAdapter
-
-
-class FakeAI(IAIAdapter):
-    def __init__(self, reply: str = "ответ", fail: bool = False):
-        self.reply = reply
-        self.fail = fail
-        self.calls = 0
-
-    async def generate_response(self, user_message, history=None) -> str:
-        self.calls += 1
-        if self.fail:
-            raise AIUnavailableError("quota")
-        return self.reply
-
-    def get_model_name(self) -> str:
-        return "fake"
-
-
-class FakeRepo(IMessageRepository):
-    def __init__(self, fail: bool = False):
-        self.rows = []
-        self.fail = fail
-
-    async def save(self, user_id, username, message_text, ai_response=None):
-        if self.fail:
-            raise RuntimeError("db down")
-        self.rows.append(
-            {
-                "sender_id": user_id,
-                "username": username,
-                "text": message_text,
-                "ai_response": ai_response,
-            }
-        )
-        return len(self.rows)
-
-    async def get_total_count(self) -> int:
-        return len(self.rows)
-
-    async def get_user_message_count(self, user_id: int) -> int:
-        return sum(1 for row in self.rows if row["sender_id"] == user_id)
+from tests.fakes import FakeAI, FakeRepo
 
 
 @pytest.mark.asyncio

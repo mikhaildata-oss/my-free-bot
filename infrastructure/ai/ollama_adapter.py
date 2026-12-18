@@ -19,9 +19,16 @@ class OllamaAdapter(IAIAdapter):
 
     provider_name = "ollama"
 
-    def __init__(self, host: str | None = None, model: str | None = None) -> None:
+    def __init__(
+        self,
+        host: str | None = None,
+        model: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.host = (host or settings.ollama_host).rstrip("/")
         self.model = model or settings.ollama_model
+        # transport нужен тестам: httpx.MockTransport подменяет сеть без monkeypatch
+        self.transport = transport
         logger.info(f"OllamaAdapter готов (host={self.host}, model={self.model})")
 
     def get_model_name(self) -> str:
@@ -47,7 +54,9 @@ class OllamaAdapter(IAIAdapter):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=settings.ai_timeout_seconds, transport=self.transport
+            ) as client:
                 response = await client.post(f"{self.host}/api/chat", json=payload)
                 response.raise_for_status()
                 data = response.json()

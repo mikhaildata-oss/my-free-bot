@@ -28,7 +28,7 @@ Telegram-бот, который отвечает на вопросы с помо
 |---|---|---|
 | Язык | **Python 3.11** | стабильные колёса для всех зависимостей |
 | HTTP | **FastAPI + Uvicorn** | приём вебхука Telegram, `/health` для мониторинга |
-| Telegram | **aiogram 3.x** | команды, кнопки, отправка ответов |
+| Telegram | **aiogram 3.x** (`<3.34`, см. [почему](docs/ARCHITECTURE.md#9-контракт-api-и-зависимости)) | команды, кнопки, отправка ответов |
 | LLM | **Groq SDK** (`openai/gpt-oss-20b`) | быстрый бесплатный инференс |
 | LLM-резерв | **Ollama** через `httpx` | локально, без квот и ключей |
 | БД | **Supabase** (Postgres + REST SDK) | история сообщений, бесплатный тариф |
@@ -121,7 +121,10 @@ application/                use cases: «ответить и сохранить�
 infrastructure/             реализации: Groq, Ollama, fallback, Supabase, лимиты
 adapters/telegram/          aiogram-хендлеры, клавиатуры, нарезка длинных ответов
 scripts/set_webhook.py      регистрация/снятие вебхука
-tests/                      смоук- и юнит-тесты (16 штук)
+scripts/export_openapi.py   экспорт и проверка контракта openapi.yaml
+openapi.yaml                зафиксированный контракт API (Swagger)
+tests/                      68 тестов: юнит, BDD (features/), контракт
+.github/workflows/ci.yml    линтер, тесты, покрытие, контракт
 docs/                       продуктовая и техническая документация
 ```
 
@@ -129,9 +132,29 @@ docs/                       продуктовая и техническая д�
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q          # 16 тестов, без сети и без реальных ключей
-ruff check .
+python -m pytest -q                                   # 68 тестов: юнит + BDD + контракт
+python -m pytest -q --cov --cov-report=term-missing   # покрытие 94% (порог 88%)
+ruff check .                                          # линтер
+python -m scripts.export_openapi --check              # контракт API актуален
 ```
+
+Что именно проверяется — в [docs/TESTING.md](docs/TESTING.md):
+
+- **юнит-тесты** — порты и адаптеры, формулы лимитов, деградация без БД;
+- **BDD-сценарии** — `tests/features/bot.feature`, текст на русском, 14 сценариев по правилам R1–R12;
+- **контрактные тесты** — `openapi.yaml` сверяется с приложением;
+- **CI** — `.github/workflows/ci.yml`, Python 3.11 (блокирующе) и 3.12 (информативно).
+
+## API и Swagger
+
+| Что | Где |
+|---|---|
+| Swagger UI | `/docs` запущенного сервиса |
+| Машиночитаемая схема | `/openapi.json` |
+| Контракт в репозитории | [`openapi.yaml`](openapi.yaml) |
+| Обновить контракт | `python -m scripts.export_openapi` |
+
+Эндпоинты: `GET /` (метаданные), `GET|HEAD /health` (живость и остаток бюджета), `POST /webhook` (Telegram).
 
 ---
 
@@ -146,6 +169,8 @@ ruff check .
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | разработчики | слои, гексагональная архитектура, деплой, устойчивость |
 | [docs/DATA-MODEL.md](docs/DATA-MODEL.md) | разработчики, аналитики | логическая и физическая модель БД, DDL, SQL для аналитики |
 | [docs/FREE-TIER.md](docs/FREE-TIER.md) | все | инженерные и юридические правила жизни на бесплатных тарифах |
+| [docs/TESTING.md](docs/TESTING.md) | разработчики, QA | пирамида тестов, BDD, контракт OpenAPI, что не покрыто |
+| [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md) | продукт, разработчики | бэклог улучшений, состояние aiogram, техдолг |
 | [docs/AUDIT.md](docs/AUDIT.md) | разработчики | какие несоответствия были в коде и как устранены |
 
 ---

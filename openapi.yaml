@@ -1,0 +1,92 @@
+openapi: 3.1.0
+info:
+  title: My Free Bot
+  summary: AI-ассистент в Telegram на бесплатном стеке
+  description: 'Бот отвечает на сообщения через LLM (Groq free tier, резерв — локальная Ollama), сохраняет
+    пары «вопрос + ответ» в Supabase и защищает бесплатную квоту персональными лимитами и общим бюджетом.
+
+
+    Документация проекта: README.md и каталог docs/. Контракт API: openapi.yaml.'
+  contact:
+    name: my-free-bot
+    url: https://github.com/mikhaildata-oss/my-free-bot
+  license:
+    name: License not specified
+  version: 1.1.0
+paths:
+  /:
+    get:
+      tags:
+      - service
+      summary: Метаданные сервиса
+      description: 'Точка входа для человека: версия, ссылка на Swagger и health-check.'
+      operationId: root__get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Root  Get
+  /health:
+    get:
+      tags:
+      - service
+      summary: Проверка живости
+      description: Возвращает статус сервиса, используемую модель, хранилище и остаток бесплатного бюджета
+        AI. Используется UptimeRobot и health-check Render.
+      operationId: health_check_health_get
+      responses:
+        '200':
+          description: Сервис отвечает, статус healthy или degraded
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Health Check Health Get
+    head:
+      tags:
+      - service
+      summary: Проверка живости (HEAD)
+      description: 'Облегчённая проверка для мониторинга: тот же статус, без тела ответа. Используется
+        UptimeRobot, чтобы не тратить трафик.'
+      operationId: health_check_head_health_head
+      responses:
+        '200':
+          description: Сервис отвечает
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Health Check Head Health Head
+  /webhook:
+    post:
+      tags:
+      - telegram
+      summary: Приём обновлений Telegram
+      description: Принимает update от Telegram, проверяет секрет и дубликаты, применяет лимиты и передаёт
+        сообщение в aiogram Dispatcher. Всегда отвечает 200 на валидный update, чтобы Telegram не зациклил
+        повторные доставки.
+      operationId: webhook_webhook_post
+      responses:
+        '200':
+          description: ok, duplicate, rate_limited или budget_exhausted
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Тело запроса не является JSON
+        '403':
+          description: Неверный X-Telegram-Bot-Api-Secret-Token
+        '503':
+          description: Бот не инициализирован (нет BOT_TOKEN)
+tags:
+- name: service
+  description: 'Служебные эндпоинты: проверка живости и метаданные сервиса.'
+- name: telegram
+  description: Вебхук Telegram Bot API. Регистрируется через scripts/set_webhook.py. Запросы без корректного
+    заголовка X-Telegram-Bot-Api-Secret-Token отклоняются.
